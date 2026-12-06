@@ -1,10 +1,10 @@
-# Post-Mortem: Writing a Custom SM86 NVFP4 KV Cache Kernel for Qwen4-35B-A3B on Dual RTX 3090s (and Accidentally Making It Faster Than Stock FP8)
+# Post-Mortem: Porting Qwen4's NVFP4 KV Cache to Ampere (SM86 / Dual RTX 3090) — 1.54× KV Capacity at Single-Stream Parity, Faster Under Swarm
 
 **Date:** December 6, 2026  
 **Hardware:** Dual RTX 3090 (Ampere `sm_86`, 24 GB each, 250 W cap), i7-4790K pinned at 3.0 GHz (no turbo, stock cooler), 32 GB DDR3, MSI Z97 Gaming 5 (PCIe 3.0 x8/x8, PHB, no P2P), SATA SSD.  
 **Model:** `qwen4-35b-a3b-heretic-w4a16` (INT4 W4A16 routed experts, 1M native context, `MTP=3`, 4 MP vision, PLE n-gram table disk-offloaded to SATA SSD).  
 **Engine:** vLLM `v0.1.dev26393+gf247de72b` (Python 3.14, FlashInfer 0.7.6, TP=2).  
-**Outcome:** Booted clean on the first try. KV cache pool jumped from **1,147,160 → 1,765,324 tokens (+53.9%, 1.68× at 1M context)**, official 3-run step rate improved **67.53 → 68.20 steps/s (+1.0%)**, and a 4-round back-to-back soak (**>1.85M prompt tokens**) held flat decode from **9.8K → 203.7K tokens (142.6 → 144.5 tok/s)**, **72/72 (100%)** exact needle recall up to **407K live concurrent KV**, and **576–618 tok/s** at 16-lane swarm with **0 preemptions** and **0 CPU throttles**.
+**Outcome:** Booted clean on the first try because we caught seven rakes in preflight. KV cache pool jumped **1.54×** (**1,147,160 → 1,765,324 tokens, +53.9%, 1.68× at 1M context**) at **single-stream speed parity** (official 3-run step rate `68.20` vs `67.53`, decode `123.51` vs `126.45` — opposite signs = tie within MTP `temp=0.7` noise). A 4-round back-to-back soak (**>1.85M prompt tokens**) held dead-flat decode from **9.8K → 203.7K tokens (142.6 → 144.5 tok/s)**, **72/72 (100%)** exact needle recall up to **407K live concurrent KV**, and **576–618 tok/s** at 16-lane swarm with **0 preemptions** and **0 CPU throttles**.
 
 ---
 
@@ -142,15 +142,15 @@ After taking a full rollback snapshot (`docker commit` + 9.7 GB `docker save` + 
 - **CUDA Graphs:** `9/9` piecewise, `7/7` full, `9/9` prefill piecewise, `7/7` prefill full, `11/11` decode full — all captured clean in **13 s** (`0.62 GiB`). Zero capture errors, zero eager fallbacks, zero `memory mapping failed` warnings.
 - **KV Pool:** **1,765,324 tokens** (`1,596` blocks @ 1,152 tokens/block, `6.63 GiB`/card, **1.68×** concurrency at 1,048,576 context) — up from 1,147,160 (1.09×). Idle VRAM: `21,291 / 21,287 MiB`.
 - **Official 3-run clean baseline (`bench-qwen4.py`, exact same 400-tok `temp=0.7` `enable_thinking=False` harness as the FP8 baseline):**
-  - **Engine step rate:** **68.20 med / 68.38 mean steps/s** (`68.20 / 68.17 / 68.76`) vs FP8 **67.53 steps/s** (**+1.0% faster**).
-  - **Decode tok/s:** **123.51 med / 123.68 mean** (`120.70 / 126.84 / 123.51`, warm TTFT `0.193 / 0.207 s`) vs FP8 `126.45 med` (`121.15–129.25`, warm TTFT `0.197 s`) — dead-heat parity within `temp=0.7` MTP sampling variance (`25.5–28.5%` / `1.77–1.86 tok/step` vs `26.5–30.3%` / `1.79–1.91 tok/step`).
+  - **Engine step rate:** **68.20 med / 68.38 mean steps/s** (`68.20 / 68.17 / 68.76`) vs FP8 **67.53 steps/s** (+1.0%).
+  - **Decode tok/s:** **123.51 med / 123.68 mean** (`120.70 / 126.84 / 123.51`, warm TTFT `0.193 / 0.207 s`) vs FP8 `126.45 med` (`121.15–129.25`, warm TTFT `0.197 s`) — step rate slightly up while median tok/s is slightly down means **single-stream parity** within `temp=0.7` MTP sampling variance (`25.5–28.5%` / `1.77–1.86 tok/step` vs `26.5–30.3%` / `1.79–1.91 tok/step`).
   - **Thermals & power:** CPU `41–44 °C` (**0 throttles**), GPUs `47 °C / 36 °C` pinned at `250 W` (`91%` util), UPS peak **66%** (vs 67% FP8).
 - **4-Round Back-to-Back Soak (>1.85M prompt tokens, unique prompts, no restarts):**
   - **Deep single-stream needle ladder (up to 203.7K):** `9,856` tok (`142.6 tok/s`, 1/1), `40,794` tok (`140.2 tok/s`, 1/1), `81,506` tok (`139.6 tok/s`, 1/1), `127,356` tok (`144.7 tok/s`, 3/3), `165,548` tok (`144.0 tok/s`, 3/3), and `203,740` tok (`144.5 tok/s`, 3/3) — **dead-flat decode across a 20.7× context span**.
   - **Sustained B=16 swarm (256 tok/lane, distinct tasks):** `618.4` (R1) / `585.1` (R2) / `576.8` (R3, `thinking=True`) / `590.4` (R4) tok/s aggregate (vs `453.6` FP8); official 400-tok step rate held at `68.0–68.8 steps/s` in every round.
   - **Escalating heavy concurrent swarms:** `12×19K` (`227,476` tok, 12/12 needles), `16×16.5K` (`264,952` tok, 16/16), `16×20K` (`325,852` tok, 16/16), and `16×25K` (`407,052` tok, 16/16) — **72/72 exact needle hits (100%)**, **0 preemptions**, **0 CPU throttles** (peaked at 70 °C on stock cooler; GPUs 70 / 66 °C @ 250 W; UPS 65–66%), and `kv_after = 0.000` with zero VRAM leak (`22,581 → 22,605 MiB` allocator high-water mark).
 
-Why did throughput go **up** instead of down? Two reasons working together:
+Why didn't software dequant hurt single-stream speed — and why did 16-lane swarm actually speed **up**? Two reasons working together:
 1. Moving 44% less KV bandwidth per sparse read (144 B/head vs 256 B/head) while hiding the register-only bit-shift dequant behind GDDR6X latency.
 2. Our fused `qsa_store_nvfp4_kv_cache` writer eliminated 11 Triton kernel launches per decode step — real relief on a 3.0 GHz Haswell CPU.
 
