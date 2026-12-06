@@ -76,11 +76,25 @@ The original design doc advertised a 3.0–3.5× KV cache boost. That math compa
 At equal pool VRAM that gives `6,336 / 3,872 = 1.636×`; actual boot landed at **1,765,324 tokens (1.54× over FP8, 1.68× at 1M context)** because the NVFP4 boot retained `0.33 GiB` more PyTorch transient activation reservation (`6.63` vs `6.96 GiB`) plus the fixed DeltaNet/ring-buffer slice.
 
 ### Trap 2: Container Drift vs. Upstream PR #71659
-Our running container (`v0.1.dev26393+gf247de72b`) was built from an orphaned commit not reachable on GitHub — and it used **Python 3.14**, not Python 3.12. Blindly bind-mounting files anchored to PR #71659 head would have silently patched the wrong paths or broken container-specific code:
+Our running container (`v0.1.dev26393+gf247de72b`) is a vLLM nightly/dev build — commit `f247de72ba79b767ef778ec3b8ae042f77f56c13` — and it used **Python 3.14**, not Python 3.12. Blindly bind-mounting files anchored to PR #71659 head would have silently patched the wrong paths or broken container-specific code:
 - Container `qsa.py` had an extra `SM12x` / CAKE branch right above the `sm_8x` `elif` gate at line 463.
 - Container `qsa_nvfp4.py` shifted the `flashinfer.sparse` import to line 376 and added backend selection below it.
 - Container `_qsa_merge_splitk_kernel` required `NUM_SPLITS` as a constexpr.
 - **Lesson:** Always `docker exec ... tar czf -` the actual files out of the running container and diff against them before writing a single patch line.
+
+**Accessing this nightly build.** It is public on Docker Hub. Our layered image was built on the `vllm/vllm-openai:qwen4` tag (amd64 digest `sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae`; CUDA 13.2.1, `TORCH_CUDA_ARCH_LIST` includes `8.6`/SM86, entrypoint `vllm serve`):
+
+```bash
+# Exact base image this overlay was verified against:
+docker pull vllm/vllm-openai:qwen4
+# Immutable, digest-pinned alternative:
+docker pull vllm/vllm-openai@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae
+# Sanity-check the build you pulled:
+docker run --rm --entrypoint python3 vllm/vllm-openai:qwen4 -c "import vllm; print(vllm.__version__)"
+# -> expect v0.1.dev26393+gf247de72b
+```
+
+Current nightlies ship as `vllm/vllm-openai:nightly` (with commit-pinned tags like `nightly-<sha>` alongside). If your nightly is newer than `f247de72b`, re-extract and re-diff the QSA files before mounting — the drift traps above are exactly what bites.
 
 ### Trap 3: `is_cake_qsa_available() == True` on SM86 Is a Lie (Sort Of)
 During preflight we probed `is_cake_qsa_available()` inside the container on our RTX 3090 and it printed `True`. For a minute we thought FlashInfer's CAKE NVFP4 kernel might be a free drop-in fallback on SM86.

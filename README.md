@@ -123,3 +123,34 @@ Expected output: byte-identical RTNE store parity, byte-identical fused K+V writ
 ## Deep Dive
 
 Read [POSTMORTEM.md](./POSTMORTEM.md) for the full writeup: the math behind the bit-exact software E4M3FN encoder and E2M1 nibble→FP16 unpack, why FlashInfer's `is_cake_qsa_available()` lied to us, the `profile_run` CUDA-graph trap caught 10 minutes before boot, and the one-word typo that broke multi-tile attention.
+
+## Attributions & Acknowledgments
+
+This overlay is built on the following open-source work, credited here per their
+licenses:
+
+- **vLLM** ([vllm-project/vllm](https://github.com/vllm-project/vllm)) — Apache 2.0.
+  The serving engine this patch targets. `patches/qsa.py` and `patches/qsa_nvfp4.py`
+  are derivative works of vLLM's Qwen4-Exp QSA implementation; they retain vLLM's
+  SPDX headers (`Apache-2.0`, "Copyright contributors to the vLLM project"), and
+  `diffs/` documents every modification per Apache 2.0 §4(b). This repository's
+  LICENSE (Apache 2.0) matches vLLM's.
+- **NVIDIA QSA — vLLM PR #71659** — the upstream QSA (Qwen Sparse Attention) design
+  and NVFP4 KV cache work (`qsa_nvfp4.py`, PrimTS attention, CAKE kernels) that this
+  overlay extends down to SM86.
+- **Qwen4-35B-A3B** (Qwen team, Alibaba) — Apache 2.0. The base model whose native
+  NVFP4 QAT KV cache and QSA sparse attention this patch unlocks on Ampere.
+- **Qwen4-35B-A3B-Heretic-W4A16** ([darrellbest](https://huggingface.co/darrellbest/Qwen4-35B-A3B-Heretic-W4A16))
+  — the INT4 W4A16 checkpoint used for every measurement in this repo, derived from
+  Qwen4-35B-A3B.
+- **Heretic** ([p-e-w/heretic](https://github.com/p-e-w/heretic)) — the training-free
+  model-modification tool behind the abliterated checkpoint above.
+- **FlashInfer** ([flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer))
+  — Apache 2.0. The attention kernel library whose NVFP4/PrimTS and CAKE paths the SM86
+  kernel interops with (and whose `is_cake_qsa_available()` the post-mortem discusses).
+- **Triton** ([triton-lang/triton](https://github.com/triton-lang/triton)) — MIT. The
+  kernel language the fused SM86 split-K sparse paged attention kernel
+  (`patches/qsa_nvfp4_sm86.py`) is written in.
+
+Thanks to the vLLM, Qwen, NVIDIA, FlashInfer and Triton communities for the open
+implementations this work stands on.
