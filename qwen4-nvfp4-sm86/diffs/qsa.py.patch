@@ -1,0 +1,49 @@
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -82,6 +82,7 @@
+     qsa_nvfp4_paged_attention,
+     qsa_nvfp4_primts_attention,
+     qsa_store_nvfp4_cache,
++    qsa_store_nvfp4_kv_cache,
+     is_cake_qsa_available,
+ )
+ from .qsa_hisparse import (
+@@ -460,7 +461,7 @@
+                         "QSA NVFP4 on SM12x requires cake_qsa_nvfp4 kernel sources "
+                         "(run `python3 tools/install_cake_qsa_nvfp4.py`)"
+                     )
+-            elif cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
++            elif cap is None or cap < (8, 0) or cap.major not in (8, 9, 10):
+                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
+         self.cache_head_size = (
+             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
+@@ -487,8 +488,7 @@
+         cache_head_size = self.cache_head_size
+         key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
+         if self.is_nvfp4:
+-            qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
+-            qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
++            qsa_store_nvfp4_kv_cache(key_cache, value_cache, slot_mapping, key, value)
+             return
+         ops.reshape_and_cache_flash(
+             key,
+@@ -886,6 +886,19 @@
+             self.kv_cache_dtype,
+             index_group=index_group,
+         )
++        if self.impl.is_nvfp4:
++            # Pre-allocate the SM86 split-K scratch at model init: profile_run
++            # never reaches the attention kernel (_run_qsa takes its non-dict
++            # metadata early path), so lazy allocation inside the kernel would
++            # race CUDA graph capture. Idempotent; the intercept re-checks.
++            from .ops.qsa_nvfp4_sm86 import init_sm86_splitk_scratch
++
++            init_sm86_splitk_scratch(
++                topk_indices_buffer.device,
++                self.num_heads,
++                self.num_kv_heads,
++                self.head_dim,
++            )
+         self.indexer = QSAIndexer(
+             vllm_config=vllm_config,
+             config=config,
