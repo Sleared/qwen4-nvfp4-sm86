@@ -2,7 +2,7 @@
 
 **A 3-file read-only overlay for vLLM that unlocks Qwen4's native NVFP4 QAT KV cache on 2020 Ampere GPUs (RTX 3090 / SM86) — no image rebuild required.**
 
-Stock vLLM explicitly blocks `--kv-cache-dtype nvfp4` below Ada/Hopper (`sm_89+`) because NVFP4 stores block scales in `float8_e4m3fn` and dispatches decode through FlashInfer paths that assume `sm_89+`. Because Qwen4-35B-A3B uses QSA sparse attention (only 10 of 40 layers keep KV cache, and the indexer caps active decode attention at top-512 blocks = 2,048 tokens + up to 3 partial-block tokens), software NVFP4 encoding + fused in-register Triton dequantization on SM86 BF16 tensor cores is not only viable — it is **faster** than the stock FP8 KV path while adding **+618K tokens (+53.9%)** of KV cache capacity.
+Stock vLLM explicitly blocks `--kv-cache-dtype nvfp4` below Ada/Hopper (`sm_89+`) because NVFP4 stores block scales in `float8_e4m3fn` and dispatches decode through FlashInfer paths that assume `sm_89+`. Because Qwen4-35B-A3B uses QSA sparse attention (only 10 of 40 layers keep KV cache, and the indexer caps active decode attention at top-512 blocks = 2,048 tokens + up to 3 partial-block tokens), software NVFP4 encoding + fused in-register Triton dequantization on SM86 BF16 tensor cores delivers **+53.9% (1.54×) more KV cache capacity (+618K tokens)** at **single-stream speed parity** with stock FP8 — and scales faster under 16-lane concurrent swarm load.
 
 ## Measured Results (2× RTX 3090, TP=2, i7-4790K @ 3.0 GHz, PCIe 3.0 x8/x8)
 
@@ -13,7 +13,7 @@ Model: `qwen4-35b-a3b-heretic-w4a16` (INT4 W4A16 routed experts, 1M native conte
 | **GPU KV Cache Pool** | 1,147,160 tokens (1.09× at 1M) | **1,765,324 tokens (1.68× at 1M)** | **+618,164 tok (+53.9%)** |
 | **Idle VRAM / 3090** | ~22,330 MiB | **21,291 / 21,287 MiB** | ~1 GiB headroom |
 | **CUDA Graphs (`[1..64]`)** | FULL_AND_PIECEWISE | **All captured clean in 13 s (0.62 GiB)** | 0 errors / 0 fallbacks |
-| **Official 3-Run Step Rate** *(400 tok, temp 0.7)* | 67.53 steps/s | **68.20 med / 68.38 mean steps/s** | **+1.0%** |
+| **Official 3-Run Step Rate** *(400 tok, temp 0.7)* | 67.53 steps/s | **68.20 med / 68.38 mean steps/s** | Parity *(+1.0%)* |
 | **Official 3-Run Decode** *(400 tok, temp 0.7)* | 126.45 med (121.2–129.3) | **123.51 med** (120.7–126.8; warm TTFT 0.193 s) | Parity *(MTP temp=0.7 noise)* |
 | **MTP=3 Acceptance** *(official 400-tok harness)* | 26.5–30.3% (1.79–1.91 tok/step) | **25.5–28.5% (1.77–1.86 tok/step)** | Parity |
 | **8-Lane Swarm** *(256 tok/lane, distinct tasks)* | ~303–380 tok/s agg | **453.6 tok/s agg** (58.8 wall / 61.8 decode per lane) | Faster |
@@ -74,7 +74,12 @@ qwen4-nvfp4-sm86/
 
 ## Quickstart (Docker Compose Bind-Mount Overlay)
 
-Tested against `vllm/vllm-openai` build `v0.1.dev26393+gf247de72b` (Python 3.14; adjust `/usr/local/lib/python3.14/...` if your image uses Python 3.12). If you are on a newer vLLM commit, inspect `diffs/*.patch` instead of blind-mounting full files.
+Tested against `vllm/vllm-openai` build `v0.1.dev26393+gf247de72b` (Python 3.14; adjust `/usr/local/lib/python3.14/...` if your image uses Python 3.12).
+
+> **Running a different vLLM commit?** Do **not** blind-mount the full `patches/qsa.py` and `patches/qsa_nvfp4.py` files — upstream QSA evolves fast and line drift will silently break container-specific branches. Instead:
+> 1. Extract your live container's files: `docker exec YOUR_CONTAINER tar czf - -C /usr/local/lib/python3.14/dist-packages/vllm models/qwen4_exp > qsa-extract.tar.gz`
+> 2. Port the 4 small touchpoints shown in `diffs/qsa.py.patch` and `diffs/qsa_nvfp4.py.patch` onto your extracted files (SM86 gate relaxation, `__init__` scratch pre-alloc, software RTNE encoder + fused K+V writer, and the SM86 dispatch intercept before `flashinfer.sparse`).
+> 3. Drop in `patches/qsa_nvfp4_sm86.py` alongside them and verify with `tests/test_qsa_nvfp4_sm86.py` before restarting production.
 
 ### 1. Run the Hardware Preflight First (Read-Only, No Model Load)
 
