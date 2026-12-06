@@ -68,8 +68,6 @@ Block scales (`E4M3FN`) are decoded using vLLM's own inline-PTX `_maybe_dequant`
 
 ## 3. Every Trap, Bug, and False Assumption We Hit
 
-This is the part worth sharing on LocalLLaMA so nobody else steps on the same rakes:
-
 ### Trap 1: The "3.0–3.5× Capacity Gain" Illusion
 The original design doc advertised a 3.0–3.5× KV cache boost. That math compared NVFP4 against a **BF16** baseline. We were already running `--kv-cache-dtype fp8` with a `bf16` indexer and `bfloat16` DeltaNet SSM state. Doing the exact per-GPU byte math across all **11 QSA layers** (10 main + 1 MTP draft, `1 KV head/rank`, `head_dim=256`, indexer `head_dim=128`, `compress_ratio=4`):
 - **FP8 + BF16 indexer:** `11 × 512 B` (main KV) + `11 × (128 × 2 / 4) = 704 B` (compressed indexer) = **6,336 B/tok** (`7.30 MB` per 1,152-token block × `1,024` blocks = `6.961 GiB` — exact match to the boot log's `6.96 GiB`).
